@@ -14,34 +14,6 @@ CHAIN_LINKS = (("source::x", "relay::realIn"), ("relay::realOut", "sink::realIn"
 GAUSS_SEIDEL = {"type": "gauss_seidel", "order": ["source", "relay", "sink"]}
 
 
-def write_ssp(path, models, links):
-    root = ET.Element("ssd:SystemStructureDescription", {
-        "name": "test", "version": "1.0",
-        "xmlns:ssd": "http://ssp-standard.org/SSP1/SystemStructureDescription",
-        "xmlns:ssc": "http://ssp-standard.org/SSP1/SystemStructureCommon",
-    })
-    system = ET.SubElement(root, "ssd:System", name="test")
-    elements = ET.SubElement(system, "ssd:Elements")
-    connections = ET.SubElement(system, "ssd:Connections")
-    connectors = {}
-    with ZipFile(path, "w") as archive:
-        for name, fmu in models.items():
-            source = f"resources/{name}.fmu"
-            component = ET.SubElement(elements, "ssd:Component", name=name, source=source)
-            connectors[name] = ET.SubElement(component, "ssd:Connectors")
-            archive.write(fmu, source)
-        for output, input_ in links:
-            upstream, output_name = output.split("::")
-            downstream, input_name = input_.split("::")
-            connector = ET.SubElement(connectors[upstream], "ssd:Connector", name=output_name, kind="output")
-            ET.SubElement(connector, "ssc:Real")
-            connector = ET.SubElement(connectors[downstream], "ssd:Connector", name=input_name, kind="input")
-            ET.SubElement(connector, "ssc:Real")
-            ET.SubElement(connections, "ssd:Connection", startElement=upstream, startConnector=output_name,
-                          endElement=downstream, endConnector=input_name)
-        archive.writestr("SystemStructure.ssd", ET.tostring(root))
-
-
 def write_identity_with_ports(path, input_name, output_name):
     names = {"realIn": input_name, "realOut": output_name}
     with ZipFile(IDENTITY) as original, ZipFile(path, "w") as updated:
@@ -65,7 +37,7 @@ class TestAlgorithms(unittest.TestCase):
             for source, sink in CHAIN_LINKS:
                 structure.make_real_connection(source, sink)
             ssp = Path(directory) / "chain.ssp"
-            write_ssp(ssp, CHAIN_MODELS, CHAIN_LINKS)
+            structure.export_ssp(ssp)
 
             for source in ({"structure": structure}, {"ssp_path": str(ssp)}):
                 for algorithm, expected in (
@@ -114,6 +86,42 @@ class TestAlgorithms(unittest.TestCase):
             self.assertEqual(engine.get_string("sink", "stringOut"), "nova")
             engine.terminate()
 
+    def test_export_ssp_round_trip_preserves_scalar_links_and_shared_output(self):
+        with TemporaryDirectory() as directory, NovaSimulationStructure() as structure:
+            for name in ("source", "sink", "other_sink"):
+                structure.add_model(name, IDENTITY)
+            structure.make_real_connection("source::realOut", "sink::realIn")
+            structure.make_real_connection("source::realOut", "other_sink::realIn")
+            structure.make_int_connection("source::integerOut", "sink::integerIn")
+            structure.make_bool_connection("source::booleanOut", "sink::booleanIn")
+            structure.make_string_connection("source::stringOut", "sink::stringIn")
+
+            path = Path(directory) / "scalars.ssp"
+            structure.export_ssp(path)
+            with ZipFile(path) as archive:
+                ssd = ET.fromstring(archive.read("SystemStructure.ssd"))
+            namespace = {"ssd": "http://ssp-standard.org/SSP1/SystemStructureDescription"}
+            outputs = ssd.findall(
+                ".//ssd:Component[@name='source']/ssd:Connectors/ssd:Connector[@name='realOut']",
+                namespace,
+            )
+            self.assertEqual(len(outputs), 1)
+
+            algorithm = {"type": "gauss_seidel", "order": ["source", "sink", "other_sink"]}
+            with NovaEngine(0.01, ssp_path=str(path), algorithm=algorithm) as engine:
+                self.assertTrue(engine.init(), NovaLib.get_last_error())
+                engine.set_real("source", "realIn", 3.0)
+                engine.set_integer("source", "integerIn", 7)
+                engine.set_bool("source", "booleanIn", True)
+                engine.set_string("source", "stringIn", "nova")
+                engine.step()
+                self.assertEqual(engine.get_real("sink", "realOut"), 3.0)
+                self.assertEqual(engine.get_real("other_sink", "realOut"), 3.0)
+                self.assertEqual(engine.get_integer("sink", "integerOut"), 7)
+                self.assertTrue(engine.get_bool("sink", "booleanOut"))
+                self.assertEqual(engine.get_string("sink", "stringOut"), "nova")
+                engine.terminate()
+
     def test_strong_coupling_steps_from_structure_and_ssp(self):
         with TemporaryDirectory() as directory, NovaSimulationStructure() as structure:
             models = {name: Path(directory) / f"{name}.fmu" for name in ("force", "velocity")}
@@ -125,7 +133,7 @@ class TestAlgorithms(unittest.TestCase):
             for source, sink in links:
                 structure.make_real_connection(source, sink)
             ssp = Path(directory) / "strong.ssp"
-            write_ssp(ssp, models, links)
+            structure.export_ssp(ssp)
 
             for source in ({"structure": structure}, {"ssp_path": str(ssp)}):
                 with NovaEngine(0.0005, algorithm={"type": "strong_coupling", "max_iterations": 2},
