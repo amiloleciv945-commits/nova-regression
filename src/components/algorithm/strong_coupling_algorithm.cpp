@@ -22,6 +22,12 @@ struct instance_wrapper
     double lastTime = 0.0;
 };
 
+struct coupling_inputs
+{
+    double force;
+    double velocity;
+};
+
 // 保持器类定义（保留原样，但本算法中未使用）
 class ZeroOrderHold
 { /* 略 */
@@ -78,9 +84,10 @@ public:
         }
 
         // 预积分阶段：设置输入
+        coupling_inputs appliedInputs{fPrev_ + fCorr_, vPrev_};
         preStepMode_ = true;
         for (auto& w : instances_) {
-            apply_input_modifiers(w, currentStepSize);
+            apply_input_modifiers(w, currentStepSize, appliedInputs);
         }
         preStepMode_ = false;
 
@@ -117,17 +124,15 @@ public:
         for (std::size_t iter = 0; iter < maxIterations_; ++iter) {
             for (auto& w : instances_) {
                 apply_output_holders(w, currentTime);
-                apply_input_modifiers(w, currentStepSize);
+                apply_input_modifiers(w, currentStepSize, appliedInputs);
                 w.instance->get_properties().apply_sets();
                 w.instance->get_properties().apply_gets();
             }
         }
 
-        // 计算残余功率和能量误差
-        double fIn = fPrev_ + fCorr_; // 当前步速度源的力输入
-        double vIn = vPrev_; // 当前步力源的速度输入
-        double residualPower = -fNew * vIn + vNew * fIn;
-        double xi = mu_ * currentStepSize * residualPower;
+        // 用本宏步下发的力和速度计算残余功率与能量误差。
+        const double residualPower = -fNew * appliedInputs.velocity + vNew * appliedInputs.force;
+        const double xi = mu_ * currentStepSize * residualPower;
 
         //log::debug("residualPower = {}, xi = {}", residualPower, xi);
 
@@ -242,7 +247,7 @@ private:
 
     void apply_output_holders(instance_wrapper&, double) { }
 
-    void apply_input_modifiers(instance_wrapper& w, double currentStepSize)
+    void apply_input_modifiers(instance_wrapper& w, double currentStepSize, coupling_inputs& appliedInputs)
     {
         if (!preStepMode_) return;
 
@@ -267,6 +272,7 @@ private:
                 }
 
                 prop->set_value(correctedValue);
+                appliedInputs.velocity = correctedValue;
                 //log::debug("[{}] Setting {} to {}", w.instance->instanceName(), forceSource_.inputName, correctedValue);
             }
         }
@@ -292,6 +298,7 @@ private:
                 }
 
                 prop->set_value(correctedValue);
+                appliedInputs.force = correctedValue;
                 //log::debug("[{}] Setting {} to {}", w.instance->instanceName(), velocitySource_.inputName, correctedValue);
             }
         }
