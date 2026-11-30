@@ -51,7 +51,7 @@ public:
         bool parallel,
         HolderType outputHolderType = HolderType::None,
         HolderType inputHolderType = HolderType::None)
-        : stepSize_(stepSize)
+        : nextStepSize_(stepSize)
         , maxIterations_(maxIterations)
         , parallel_(parallel)
         , outputHolderType_(outputHolderType)
@@ -70,7 +70,7 @@ public:
 
     double step(double currentTime)
     {
-        stepSize_ = std::max(stepSize_, minStep_);
+        const double currentStepSize = std::max(nextStepSize_, minStep_);
 
         if (firstStep_) {
             initializeRoles();
@@ -80,7 +80,7 @@ public:
         // 预积分阶段：设置输入
         preStepMode_ = true;
         for (auto& w : instances_) {
-            apply_input_modifiers(w, currentTime);
+            apply_input_modifiers(w, currentStepSize);
         }
         preStepMode_ = false;
 
@@ -90,7 +90,7 @@ public:
 
         // 积分
         for (auto& w : instances_) {
-            w.instance->step(currentTime, stepSize_);
+            w.instance->step(currentTime, currentStepSize);
         }
 
         // 读取输出
@@ -117,7 +117,7 @@ public:
         for (std::size_t iter = 0; iter < maxIterations_; ++iter) {
             for (auto& w : instances_) {
                 apply_output_holders(w, currentTime);
-                apply_input_modifiers(w, currentTime);
+                apply_input_modifiers(w, currentStepSize);
                 w.instance->get_properties().apply_sets();
                 w.instance->get_properties().apply_gets();
             }
@@ -127,23 +127,23 @@ public:
         double fIn = fPrev_ + fCorr_; // 当前步速度源的力输入
         double vIn = vPrev_; // 当前步力源的速度输入
         double residualPower = -fNew * vIn + vNew * fIn;
-        double xi = mu_ * stepSize_ * residualPower;
+        double xi = mu_ * currentStepSize * residualPower;
 
         //log::debug("residualPower = {}, xi = {}", residualPower, xi);
 
-        // 步长自适应
+        // 自适应结果用于下一宏步。
+        double nextStepSize = currentStepSize;
         if (std::abs(xi) > energyTol_) {
-            stepSize_ *= 0.9;
-            //log::debug("Energy error too large (|ξ|={:.2e}), reducing step to {}", std::abs(xi), stepSize_);
+            nextStepSize *= 0.9;
         } else if (std::abs(xi) < energyTol_ / 100.0) {
-            stepSize_ = std::min(stepSize_ * 1.2 , maxStep_);
+            nextStepSize = std::min(nextStepSize * 1.2, maxStep_);
         }
-        stepSize_ = std::max(stepSize_, minStep_);
+        nextStepSize = std::max(nextStepSize, minStep_);
 
         // 计算下一步修正力（作用于速度源的力输入）
         double fCorrNext = 0.0;
         if (std::abs(vNew) > 1e-12) {
-            fCorrNext = -xi / (vNew * stepSize_);
+            fCorrNext = -xi / (vNew * nextStepSize);
         } else {
             fCorrNext = 0.0;
         }
@@ -152,15 +152,16 @@ public:
         fPrev_ = fNew;
         vPrev_ = vNew;
         fCorr_ = fCorrNext;
+        nextStepSize_ = nextStepSize;
 
-        return currentTime + stepSize_;
+        return currentTime + currentStepSize;
     }
 
     void set_output_holder_type(HolderType type) { outputHolderType_ = type; }
     void set_input_holder_type(HolderType type) { inputHolderType_ = type; }
 
 private:
-    double stepSize_;
+    double nextStepSize_;
     std::size_t maxIterations_;
     bool parallel_;
     HolderType outputHolderType_;
@@ -241,7 +242,7 @@ private:
 
     void apply_output_holders(instance_wrapper&, double) { }
 
-    void apply_input_modifiers(instance_wrapper& w, double /*currentTime*/)
+    void apply_input_modifiers(instance_wrapper& w, double currentStepSize)
     {
         if (!preStepMode_) return;
 
@@ -254,9 +255,9 @@ private:
                 // 应用一阶保持器修正
                 if (inputHolderType_ == HolderType::FirstOrder) {
                     auto it = w.prevInputValues.find(forceSource_.inputName);
-                    if (it != w.prevInputValues.end() && stepSize_ > 1e-12) {
+                    if (it != w.prevInputValues.end() && currentStepSize > minStep_) {
                         double prevInputVal = it->second;
-                        double holderCorrection = 0.45*(baseValue - prevInputVal); // / stepSize_;
+                        double holderCorrection = 0.45*(baseValue - prevInputVal);
                         correctedValue = baseValue + holderCorrection;
                         //log::debug("[{}] FirstOrder holder: base={}, prev={}, correction={}, final={}",
                             //w.instance->instanceName(), baseValue, prevInputVal, holderCorrection, correctedValue);
@@ -279,9 +280,9 @@ private:
                 // 应用一阶保持器修正
                 if (inputHolderType_ == HolderType::FirstOrder) {
                     auto it = w.prevInputValues.find(velocitySource_.inputName);
-                    if (it != w.prevInputValues.end() && stepSize_ > 1e-12) {
+                    if (it != w.prevInputValues.end() && currentStepSize > minStep_) {
                         double prevInputVal = it->second;
-                        double holderCorrection = 0.45*(baseValue - prevInputVal); // / stepSize_;
+                        double holderCorrection = 0.45*(baseValue - prevInputVal);
                         correctedValue = baseValue + holderCorrection;
                         //log::debug("[{}] FirstOrder holder: base={}, prev={}, correction={}, final={}",
                             //w.instance->instanceName(), baseValue, prevInputVal, holderCorrection, correctedValue);
