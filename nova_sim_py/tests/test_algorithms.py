@@ -139,9 +139,32 @@ class TestAlgorithms(unittest.TestCase):
                 with NovaEngine(0.0005, algorithm={"type": "strong_coupling", "max_iterations": 2},
                                 **source) as engine:
                     self.assertTrue(engine.init(), NovaLib.get_last_error())
-                    self.assertAlmostEqual(engine.step(), 0.0006)
-                    self.assertAlmostEqual(engine.step(), 0.00132)
+                    self.assertAlmostEqual(engine.step(), 0.0005)
+                    self.assertAlmostEqual(engine.step(), 0.0011)
+                    self.assertAlmostEqual(engine.step(), 0.00182)
                     engine.terminate()
+
+    def test_strong_coupling_energy_residual_uses_corrected_inputs(self):
+        step_size = 3.75e-6
+        with TemporaryDirectory() as directory, NovaSimulationStructure() as structure:
+            force = Path(directory) / "force.fmu"
+            velocity = Path(directory) / "velocity.fmu"
+            write_identity_with_ports(force, "V_input", "F")
+            write_identity_with_ports(velocity, "F_input", "V")
+            structure.add_model("force", force)
+            structure.add_model("velocity", velocity)
+            structure.add_parameter_set("initial", {"force::V_input": 2.0, "velocity::F_input": 1.0})
+
+            algorithm = {"type": "strong_coupling", "input_holder_type": 2}
+            with NovaEngine(step_size, structure=structure, algorithm=algorithm) as engine:
+                self.assertTrue(engine.init(parameter_set="initial"), NovaLib.get_last_error())
+                self.assertAlmostEqual(engine.step(), step_size, delta=1e-12)
+                self.assertAlmostEqual(engine.step(), 2 * step_size, delta=1e-12)
+                self.assertAlmostEqual(engine.get_real("force", "V_input"), 2.45)
+                self.assertAlmostEqual(engine.get_real("velocity", "F_input"), -0.5375)
+                # The corrected inputs put this step over the energy tolerance.
+                self.assertAlmostEqual(engine.step(), 2.9 * step_size, delta=1e-12)
+                engine.terminate()
 
     def test_invalid_options_and_order_report_errors(self):
         with NovaSimulationStructure() as structure:
