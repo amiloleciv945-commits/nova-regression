@@ -158,6 +158,32 @@ class TestAlgorithms(unittest.TestCase):
                 self.assertAlmostEqual(engine.step(), 2.9 * step_size, delta=1e-12)
                 engine.terminate()
 
+    def test_strong_coupling_uses_fixed_step_without_both_roles(self):
+        step_size = 0.02
+        algorithm = {"type": "strong_coupling", "input_holder_type": 2}
+        with TemporaryDirectory() as directory:
+            for input_port, output_port in (("realIn", "realOut"), ("V_input", "F"), ("F_input", "V")):
+                with self.subTest(input_port=input_port), NovaSimulationStructure() as structure:
+                    sink = Path(directory) / f"{input_port}.fmu"
+                    write_identity_with_ports(sink, input_port, output_port)
+                    models = {"source": IDENTITY, "sink": sink}
+                    links = (("source::realOut", f"sink::{input_port}"),)
+                    for name, fmu in models.items():
+                        structure.add_model(name, fmu)
+                    structure.make_real_connection(*links[0])
+                    ssp = Path(directory) / f"{input_port}.ssp"
+                    write_ssp(ssp, models, links)
+
+                    for source in ({"structure": structure}, {"ssp_path": str(ssp)}):
+                        with self.subTest(entry=next(iter(source))):
+                            with NovaEngine(step_size, algorithm=algorithm, **source) as engine:
+                                self.assertTrue(engine.init(), NovaLib.get_last_error())
+                                engine.set_real("source", "realIn", 3.0)
+                                for index in range(1, 4):
+                                    self.assertAlmostEqual(engine.step(), index * step_size)
+                                self.assertAlmostEqual(engine.get_real("sink", output_port), 3.0)
+                                engine.terminate()
+
     def test_invalid_options_and_order_report_errors(self):
         with NovaSimulationStructure() as structure:
             structure.add_model("source", IDENTITY)

@@ -1,11 +1,13 @@
 #include "nova/components/algorithm/strong_coupling_algorithm.hpp"
 
+#include "nova/components/algorithm/fixed_step_algorithm.hpp"
 #include "nova/components/logger/logger.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace nova;
@@ -62,26 +64,38 @@ public:
         , parallel_(parallel)
         , outputHolderType_(outputHolderType)
         , inputHolderType_(inputHolderType)
-    {
-        if (outputHolderType_ != HolderType::None || inputHolderType_ != HolderType::None) {
-            log::warn("Energy‑correction algorithm may override holder settings. Use None for optimal behavior.");
-        }
-    }
+    { }
 
     void model_instance_added(model_instance* instance)
     {
+        if (fixedStepFallback_) {
+            fixedStepFallback_->model_instance_added(instance);
+            return;
+        }
         log::debug("Strong coupling: model added [{}]", instance->instanceName());
         instances_.push_back(instance_wrapper{instance});
     }
 
     double step(double currentTime)
     {
-        const double currentStepSize = std::max(nextStepSize_, minStep_);
-
         if (firstStep_) {
-            initializeRoles();
+            if (!initializeRoles()) {
+                auto fallback = std::make_unique<fixed_step_algorithm>(nextStepSize_, parallel_);
+                for (const auto& wrapper : instances_) {
+                    fallback->model_instance_added(wrapper.instance);
+                }
+                log::info("Strong coupling: incomplete force/velocity ports; using fixed step ({})", nextStepSize_);
+                fixedStepFallback_ = std::move(fallback);
+            } else if (outputHolderType_ != HolderType::None || inputHolderType_ != HolderType::None) {
+                log::warn("Energy‑correction algorithm may override holder settings. Use None for optimal behavior.");
+            }
             firstStep_ = false;
         }
+        if (fixedStepFallback_) {
+            return fixedStepFallback_->step(currentTime);
+        }
+
+        const double currentStepSize = std::max(nextStepSize_, minStep_);
 
         // 预积分阶段：设置输入
         coupling_inputs appliedInputs{fPrev_ + fCorr_, vPrev_};
@@ -172,6 +186,7 @@ private:
     HolderType outputHolderType_;
     HolderType inputHolderType_;
 
+    std::unique_ptr<fixed_step_algorithm> fixedStepFallback_;
     std::vector<instance_wrapper> instances_;
     double lastTime_ = -1.0; // 上次宏步时间
     double forcePrev_ = 0.0; // 力源上一步输出
@@ -200,49 +215,27 @@ private:
     SourceInfo forceSource_; // 力源：输出 "F"，输入 "V_input"
     SourceInfo velocitySource_; // 速度源：输出 "V"，输入 "F_input"
 
-    void initializeRoles()
+    bool initializeRoles()
     {
         for (auto& w : instances_) {
             auto& props = w.instance->get_properties();
 
-            // 检查是否为力源：拥有输出 "F" 和输入 "V_input"
-            bool hasF = props.get_real_property("F") != nullptr;
-            bool hasVInput = props.get_real_property("V_input") != nullptr;
-            if (hasF && hasVInput) {
-                if (!forceSource_.inst) {
-                    forceSource_.inst = w.instance;
-                    forceSource_.outputName = "F";
-                    forceSource_.inputName = "V_input";
-                    if (auto* prop = props.get_real_property("F")) {
-                        fPrev_ = prop->get_value(); // 初始力输出
-                    }
-                    //log::debug("Force source: {}", w.instance->instanceName());
-                } else {
-                    //log::warn("Multiple force sources detected, using first one.");
-                }
+            if (!forceSource_.inst && props.get_real_property("F") && props.get_real_property("V_input")) {
+                forceSource_ = {w.instance, "F", "V_input"};
             }
-
-            // 检查是否为速度源：拥有输出 "V" 和输入 "F_input"
-            bool hasV = props.get_real_property("V") != nullptr;
-            bool hasFInput = props.get_real_property("F_input") != nullptr;
-            if (hasV && hasFInput) {
-                if (!velocitySource_.inst) {
-                    velocitySource_.inst = w.instance;
-                    velocitySource_.outputName = "V";
-                    velocitySource_.inputName = "F_input";
-                    if (auto* prop = props.get_real_property("V")) {
-                        vPrev_ = prop->get_value(); // 初始速度输出
-                    }
-                    //log::debug("Velocity source: {}", w.instance->instanceName());
-                } else {
-                    //log::warn("Multiple velocity sources detected, using first one.");
-                }
+            if (!velocitySource_.inst && props.get_real_property("V") && props.get_real_property("F_input")) {
+                velocitySource_ = {w.instance, "V", "F_input"};
             }
         }
 
         if (!forceSource_.inst || !velocitySource_.inst) {
-            log::err("Energy‑correction algorithm requires one force source (with F output and V_input input) and one velocity source (with V output and F_input input).");
+            return false;
         }
+
+        // 两个角色齐备后才读取初始输出。
+        fPrev_ = forceSource_.inst->get_properties().get_real_property(forceSource_.outputName)->get_value();
+        vPrev_ = velocitySource_.inst->get_properties().get_real_property(velocitySource_.outputName)->get_value();
+        return true;
     }
 
     void apply_output_holders(instance_wrapper&, double) { }
